@@ -18,6 +18,12 @@
     import WASILibc
 #endif
 
+#if os(iOS)
+    private let workerGuestWaitReadable = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "herdr_worker_guest_wait_readable").map {
+        unsafeBitCast($0, to: (@convention(c) (CInt) -> Void).self)
+    }
+#endif
+
 // MARK: - Internal libc indirections
 
 #if canImport(Glibc) || canImport(Android)
@@ -152,6 +158,9 @@ struct FileDescriptor: Sendable, Hashable {
 
     func read(into buffer: UnsafeMutableRawBufferPointer) throws -> Int {
         guard let base = buffer.baseAddress, buffer.count > 0 else { return 0 }
+        #if os(iOS)
+            workerGuestWaitReadable?(rawValue)
+        #endif
         #if os(Windows)
             return try Int(valueOrErrno { _read(rawValue, base, UInt32(min(buffer.count, Int(Int32.max)))) })
         #elseif canImport(Darwin) || canImport(Glibc) || canImport(Musl) || canImport(Android) || os(WASI)
@@ -389,6 +398,20 @@ struct FileDescriptor: Sendable, Hashable {
         #endif
     }
 
+    /// Update a directory-relative entry without following the final symlink.
+    func setTimes(at path: String, access: FileTime, modification: FileTime) throws {
+        #if canImport(Darwin)
+            let times = ContiguousArray([_posixTimespec(access), _posixTimespec(modification)])
+            _ = try times.withUnsafeBufferPointer { timesPtr in
+                try valueOrErrno(retryOnInterrupt: false) {
+                    path.withCString { utimensat(rawValue, $0, timesPtr.baseAddress!, AT_SYMLINK_NOFOLLOW) }
+                }
+            }
+        #else
+            throw WASIAbi.Errno.ENOTSUP
+        #endif
+    }
+
     /// Removes a file or directory entry relative to this directory
     /// descriptor; the C equivalent is `unlinkat`.
     func remove(at path: String, options: RemoveOptions = []) throws {
@@ -554,6 +577,7 @@ enum PlatformScheduler {
             if options.contains(.append) { flags |= O_APPEND }
             if options.contains(.nonBlocking) { flags |= O_NONBLOCK }
             if options.contains(.noFollow) { flags |= O_NOFOLLOW }
+            if options.contains(.closeOnExec) { flags |= O_CLOEXEC }
             if options.contains(.directory) { flags |= O_DIRECTORY }
             if options.contains(.create) { flags |= O_CREAT }
             if options.contains(.exclusiveCreate) { flags |= O_EXCL }
