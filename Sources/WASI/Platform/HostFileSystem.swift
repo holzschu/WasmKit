@@ -61,15 +61,22 @@ final class HostFileSystem: FileSystemImplementation, Sendable {
             fdflags: fdflags
         )
 
-        let actualFileType = try hostFd.attributes().fileType
-        if oflags.contains(.DIRECTORY), !actualFileType.isDirectory {
-            throw WASIAbi.Errno.ENOTDIR
-        }
-
-        if actualFileType.isDirectory {
-            return .directory(DirEntry(preopenPath: nil, fd: hostFd))
-        } else {
+        #if os(iOS)
+            if dirFd.isSyntheticTTY(path: path) {
+                return .file(RegularFileEntry(fd: hostFd, accessMode: accessMode, isEmulatedTerminal: true))
+            }
+        #endif
+        do {
+            let actualFileType = try hostFd.attributes().fileType
+            if oflags.contains(.DIRECTORY), !actualFileType.isDirectory {
+                throw WASIAbi.Errno.ENOTDIR
+            }
+            if actualFileType.isDirectory {
+                return .directory(DirEntry(preopenPath: nil, fd: hostFd, confinesPaths: dirFd.confinesPaths))
+            }
             return .file(RegularFileEntry(fd: hostFd, accessMode: accessMode))
+        } catch {
+            throw CleanupFailure.preserving(error, cleanup: hostFd.close)
         }
     }
 
