@@ -18,6 +18,20 @@
     import WASILibc
 #endif
 
+#if os(iOS)
+    private let workerGuestWaitReadable = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "herdr_worker_guest_wait_readable").map {
+        unsafeBitCast($0, to: (@convention(c) (CInt) -> Void).self)
+    }
+#endif
+
+#if canImport(Darwin)
+    // The embedder recognizes a live terminal input by host descriptor. It
+    // returns -2 to leave the read to WASI, or a POSIX read result otherwise.
+    private let commandTerminalRead = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "ashell_command_terminal_read").map {
+        unsafeBitCast($0, to: (@convention(c) (CInt, UnsafeMutableRawPointer, Int) -> Int).self)
+    }
+#endif
+
 // MARK: - Internal libc indirections
 
 #if canImport(Glibc) || canImport(Android)
@@ -151,11 +165,29 @@ struct FileDescriptor: Sendable, Hashable {
     }
 
     func read(into buffer: UnsafeMutableRawBufferPointer) throws -> Int {
-        guard let base = buffer.baseAddress, buffer.count > 0 else { return 0 }
+        try read(into: buffer, allowCommandTerminal: false).count
+    }
+
+    func read(into buffer: UnsafeMutableRawBufferPointer, allowCommandTerminal: Bool) throws -> (count: Int, terminal: Bool) {
+        guard let base = buffer.baseAddress, buffer.count > 0 else { return (0, false) }
+        #if os(iOS)
+            workerGuestWaitReadable?(rawValue)
+        #endif
+        #if canImport(Darwin)
+            if allowCommandTerminal, let commandTerminalRead {
+                var count: Int
+                repeat { count = commandTerminalRead(rawValue, base, buffer.count) } while count == -1 && errno == EINTR
+                if count != -2 {
+                    if count == -1 { throw _wasiError(fromErrno: errno) }
+                    guard (0...buffer.count).contains(count) else { throw WASIAbi.Errno.EIO }
+                    return (count, true)
+                }
+            }
+        #endif
         #if os(Windows)
-            return try Int(valueOrErrno { _read(rawValue, base, UInt32(min(buffer.count, Int(Int32.max)))) })
+            return (try Int(valueOrErrno { _read(rawValue, base, UInt32(min(buffer.count, Int(Int32.max)))) }), false)
         #elseif canImport(Darwin) || canImport(Glibc) || canImport(Musl) || canImport(Android) || os(WASI)
-            return try valueOrErrno { _pal_read(rawValue, base, buffer.count) }
+            return (try valueOrErrno { _pal_read(rawValue, base, buffer.count) }, false)
         #else
             throw WASIAbi.Errno.ENOTSUP
         #endif
@@ -389,6 +421,20 @@ struct FileDescriptor: Sendable, Hashable {
         #endif
     }
 
+    /// Update a directory-relative entry without following the final symlink.
+    func setTimes(at path: String, access: FileTime, modification: FileTime) throws {
+        #if canImport(Darwin)
+            let times = ContiguousArray([_posixTimespec(access), _posixTimespec(modification)])
+            _ = try times.withUnsafeBufferPointer { timesPtr in
+                try valueOrErrno(retryOnInterrupt: false) {
+                    path.withCString { utimensat(rawValue, $0, timesPtr.baseAddress!, AT_SYMLINK_NOFOLLOW) }
+                }
+            }
+        #else
+            throw WASIAbi.Errno.ENOTSUP
+        #endif
+    }
+
     /// Removes a file or directory entry relative to this directory
     /// descriptor; the C equivalent is `unlinkat`.
     func remove(at path: String, options: RemoveOptions = []) throws {
@@ -554,6 +600,7 @@ enum PlatformScheduler {
             if options.contains(.append) { flags |= O_APPEND }
             if options.contains(.nonBlocking) { flags |= O_NONBLOCK }
             if options.contains(.noFollow) { flags |= O_NOFOLLOW }
+            if options.contains(.closeOnExec) { flags |= O_CLOEXEC }
             if options.contains(.directory) { flags |= O_DIRECTORY }
             if options.contains(.create) { flags |= O_CREAT }
             if options.contains(.exclusiveCreate) { flags |= O_EXCL }
