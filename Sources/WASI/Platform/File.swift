@@ -29,6 +29,11 @@ extension FdWASIFile {
         )
     }
 
+    func setFilestatSize(_ size: WASIAbi.FileSize) throws {
+        guard accessMode.contains(.write) else { throw WASIAbi.Errno.EBADF }
+        try fd.truncate(size: WASIAbi.hostOffset(size))
+    }
+
     func sync() throws {
         try fd.sync()
     }
@@ -50,20 +55,13 @@ extension FdWASIFile {
                     try fd.write(UnsafeRawBufferPointer($0))
                 })
         }
-        // for debugging purposes
-        for index in 0..<buffers.count {
-            try buffers.withHostBuffer(at: index) {
-                let typedPtr = $0.bindMemory(to: CChar.self)
-                let decompressedString = String(cString: typedPtr.baseAddress!)
-                NSLog("writing on \(fd.rawValue): \(decompressedString)")
-                return 0
-            }
-        }
+        // WASI iovecs are byte-counted and need not contain a NUL.
         return bytesWritten
     }
 
     @inlinable
     func pwrite(vectored buffers: GuestBuffers, offset: WASIAbi.FileSize) throws -> WASIAbi.Size {
+        guard accessMode.contains(.write) else { throw WASIAbi.Errno.EBADF }
         // TODO: Use `pwritev`
         var currentOffset = try WASIAbi.hostOffset(offset)
         for index in 0..<buffers.count {
@@ -85,10 +83,18 @@ extension FdWASIFile {
         }
         var nread: UInt32 = 0
         for index in 0..<buffers.count {
-            nread += UInt32(
-                try buffers.withHostBuffer(at: index) {
-                    try fd.read(into: $0)
-                })
+            var ended = false
+            let count = try buffers.withHostBuffer(at: index) { buffer in
+                let result = try fd.read(into: buffer, allowCommandTerminal: true)
+                // A second terminal read could consume the next EOF or block
+                // after this call has already obtained bytes.
+                ended = result.terminal
+                return result.count
+            }
+            nread += UInt32(count)
+            // A one-shot EOF or short terminal read ends the syscall, not just
+            // this iovec. Do not consume input that belongs to the next read.
+            if ended { break }
         }
         return nread
     }
@@ -115,6 +121,12 @@ extension FdWASIFile {
 struct RegularFileEntry: FdWASIFile {
     let fd: FileDescriptor
     let accessMode: FileAccessMode
+    var isEmulatedTerminal = false
+
+    func fileType() throws -> WASIAbi.FileType {
+        if isEmulatedTerminal { return .CHARACTER_DEVICE }
+        return try WASIAbi.FileType(platformFileType: fd.attributes().fileType)
+    }
 }
 
 extension FdWASIFile {
