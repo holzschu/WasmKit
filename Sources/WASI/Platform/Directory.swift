@@ -1,15 +1,26 @@
 import Foundation
 import WasmTypes
 
+#if os(iOS)
+    import Darwin
+
+    private typealias OpenWorkerNullDevice = @convention(c) (CInt, UnsafeMutablePointer<CInt>) -> CInt
+    private let openWorkerNullDevice = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "herdr_worker_open_null_device").map {
+        unsafeBitCast($0, to: OpenWorkerNullDevice.self)
+    }
+#endif
+
 struct DirEntry {
     let preopenPath: String?
     let fd: FileDescriptor
+    var confinesPaths = false
 }
 
 extension DirEntry: WASIDir, FdWASIEntry {
     #if os(iOS)
-        private func isSyntheticTTY(path: String) -> Bool {
-            (preopenPath == "/dev" && path == "tty") || (preopenPath == "/" && (path == "dev/tty" || path == "/dev/tty"))
+        func isSyntheticTTY(path: String) -> Bool {
+            guard !confinesPaths else { return false }
+            return (preopenPath == "/dev" && path == "tty") || (preopenPath == "/" && (path == "dev/tty" || path == "/dev/tty"))
         }
     #endif
 
@@ -73,32 +84,70 @@ extension DirEntry: WASIDir, FdWASIEntry {
         }
 
         #if os(iOS)
-        // A sandboxed command can expose /dev/tty through the root preopen
-        // without opening the /dev directory itself.
-        if isSyntheticTTY(path: path) {
-            return FileDescriptor(rawValue: 4) // special case for /dev/tty
-        }
-        let permissions = FileDescriptor.FilePermissions(rawValue: 0o644)
-        // Preserve a-Shell's cwd-relative files for the root preopen. WASI libc
-        // also strips this preopen's slash from absolute paths; resolve a miss
-        // against its descriptor so creating a new absolute file works too.
-        if preopenPath == "/" && !path.hasPrefix("/") {
-            do {
-                return try FileDescriptor.open(path, mode, options: options, permissions: permissions)
-            } catch let error as WASIAbi.Errno {
-                guard error == .ENOENT else { throw error }
+            // Exact workers can ask their broker for the fixed null device, not /dev.
+            // Shell write redirections use create/truncate or append; these flags
+            // do not affect this device and are not passed to the broker.
+            let nullOpenFlags: WASIAbi.Oflags = accessMode.contains(.write) ? [.CREAT, .TRUNC] : []
+            let nullFdFlags: WASIAbi.Fdflags = accessMode.contains(.write) ? [.APPEND] : []
+            if confinesPaths, preopenPath == "/", (path == "dev/null" || path == "/dev/null"),
+                oflags.isSubset(of: nullOpenFlags), fdflags.isSubset(of: nullFdFlags), let openWorkerNullDevice
+            {
+                let access: CInt = mode == .readWrite ? O_RDWR : (mode == .writeOnly ? O_WRONLY : O_RDONLY)
+                var opened: CInt = -1
+                let error = openWorkerNullDevice(access, &opened)
+                if error != 0 { throw _wasiError(fromErrno: error) }
+                guard opened >= 0 else { throw WASIAbi.Errno.EIO }
+                return FileDescriptor(rawValue: opened)
             }
-        }
-        return try fd.open(at: path, mode, options: options, permissions: permissions)
-        #else
-        let newFd = try SandboxPrimitives.openAt(
-            start: self.fd,
-            path: GuestPath(path), mode: mode, options: options,
-            // Use 0o600 open mode as the minimum permission
+            if !confinesPaths {
+                if isSyntheticTTY(path: path) {
+                    if oflags.contains(.DIRECTORY) { throw WASIAbi.Errno.ENOTDIR }
+                    if oflags.contains([.CREAT, .EXCL]) { throw WASIAbi.Errno.EEXIST }
+                    if !fdflags.subtracting(.APPEND).isEmpty { throw WASIAbi.Errno.ENOTSUP }
+                    // CREAT, TRUNC and APPEND do not modify a terminal. Do not
+                    // mutate the shared socket's open-file description.
+                    typealias SessionTTY = @convention(c) () -> CInt
+                    let global = UnsafeMutableRawPointer(bitPattern: -2)
+                    let commandTTY = dlsym(global, "ios_getCommandTTY").map {
+                        unsafeBitCast($0, to: SessionTTY.self)()
+                    } ?? -1
+                    let splitInput = dlsym(global, "ios_getSplitCommandTTYInput").map {
+                        unsafeBitCast($0, to: SessionTTY.self)()
+                    } ?? -1
+                    // The cooked input relay owns the raw socket's read side.
+                    // A single guest descriptor cannot represent both streams.
+                    if splitInput >= 0, mode == .readWrite { throw WASIAbi.Errno.ENOTSUP }
+                    var tty = splitInput >= 0 && mode == .readOnly ? splitInput : commandTTY
+                    if tty < 0, mode == .readOnly, let symbol = dlsym(global, "ios_gettty") {
+                        tty = unsafeBitCast(symbol, to: SessionTTY.self)()
+                    }
+                    guard tty >= 0 else { throw WASIAbi.Errno.ENXIO }
+                    let flags = try valueOrErrno { fcntl(tty, F_GETFL) }
+                    let access: CInt = mode == .readWrite ? O_RDWR : (mode == .writeOnly ? O_WRONLY : O_RDONLY)
+                    // The app's input stream cannot acquire write rights just
+                    // because the guest requested O_RDWR. Dash falls back to
+                    // a live stdio TTY when the dedicated open is unavailable.
+                    guard (flags & O_ACCMODE) == O_RDWR || (flags & O_ACCMODE) == access else {
+                        throw WASIAbi.Errno.EACCES
+                    }
+                    return FileDescriptor(rawValue: try valueOrErrno { fcntl(tty, F_DUPFD_CLOEXEC, 5) })
+                }
+                let permissions = FileDescriptor.FilePermissions(rawValue: 0o644)
+                if preopenPath == "/" && !path.hasPrefix("/") {
+                    do {
+                        return try FileDescriptor.open(path, mode, options: options, permissions: permissions)
+                    } catch let error as WASIAbi.Errno {
+                        guard error == .ENOENT else { throw error }
+                    }
+                }
+                return try fd.open(at: path, mode, options: options, permissions: permissions)
+            }
+        #endif
+        if confinesPaths { options.insert(.closeOnExec) }
+        return try SandboxPrimitives.openAt(
+            start: fd, path: GuestPath(path), mode: mode, options: options,
             permissions: .ownerReadWrite
         )
-        return newFd
-        #endif
     }
 
     func setFilestatTimes(
@@ -106,6 +155,19 @@ extension DirEntry: WASIDir, FdWASIEntry {
         atim: WASIAbi.Timestamp, mtim: WASIAbi.Timestamp,
         fstFlags: WASIAbi.FstFlags, symlinkFollow: Bool
     ) throws {
+        if confinesPaths {
+            let (access, modification) = try WASIAbi.Timestamp.platformTimeSpec(
+                atim: atim, mtim: mtim, fstFlags: fstFlags
+            )
+            func update(_ parent: FileDescriptor, _ name: String) throws {
+                try parent.setTimes(at: name, access: access, modification: modification)
+            }
+            if symlinkFollow {
+                return try SandboxPrimitives.withMetadataTarget(start: fd, path: path, update)
+            }
+            let parent = try SandboxPrimitives.openParent(start: fd, path: path)
+            return try parent.withFields(update)
+        }
         let fd = try openFile(
             symlinkFollow: symlinkFollow, path: path,
             oflags: [], accessMode: .write, fdflags: []
@@ -144,8 +206,9 @@ extension DirEntry: WASIDir, FdWASIEntry {
         }
     }
 
-    #if os(iOS)
-        private func renameParent(path: String) throws -> SplitPath {
+    private func renameParent(path: String) throws -> SplitPath {
+        #if os(iOS)
+            if confinesPaths { return try SandboxPrimitives.openParent(start: fd, path: path) }
             guard let (parent, basename) = splitParent(path: path) else {
                 throw WASIAbi.Errno.ENOENT
             }
@@ -158,8 +221,10 @@ extension DirEntry: WASIDir, FdWASIEntry {
                 oflags: .DIRECTORY, accessMode: .read, fdflags: []
             )
             return SplitPath(parentFd: parentFd, basename: basename.string, isTemporary: true)
-        }
-    #endif
+        #else
+            return try SandboxPrimitives.openParent(start: fd, path: path)
+        #endif
+    }
 
     func rename(from sourcePath: String, toDir newDir: any WASIDir, to destPath: String) throws {
         guard let newDir = newDir as? Self else {
@@ -175,18 +240,9 @@ extension DirEntry: WASIDir, FdWASIEntry {
         let oldPath = SandboxPrimitives.stripDirSuffix(sourcePath)
         let newPath = SandboxPrimitives.stripDirSuffix(destPath)
 
-        #if os(iOS)
         let sourceResult = try renameParent(path: oldPath)
-        let destResult = try newDir.renameParent(path: newPath)
-        #else
-        let sourceResult = try SandboxPrimitives.openParent(
-            start: fd, path: oldPath
-        )
-        let destResult = try SandboxPrimitives.openParent(
-            start: newDir.fd, path: newPath
-        )
-        #endif
         try sourceResult.withFields { sourceDir, sourceBasename in
+            let destResult = try newDir.renameParent(path: newPath)
             try destResult.withFields { destDir, destBasename in
                 // Re-append a slash if the original path had one
                 let finalSourceBasename = oldHasTrailingSlash ? sourceBasename + "/" : sourceBasename
@@ -268,6 +324,11 @@ extension DirEntry: WASIDir, FdWASIEntry {
     }
 
     func attributes(path: String, symlinkFollow: Bool) throws -> WASIAbi.Filestat {
+        if confinesPaths && symlinkFollow {
+            return try SandboxPrimitives.withMetadataTarget(start: fd, path: path) { parent, name in
+                try WASIAbi.Filestat(stat: parent.attributes(at: name, options: [.noFollow]))
+            }
+        }
         var options: FileDescriptor.AtOptions = []
         if !symlinkFollow {
             options.insert(.noFollow)
