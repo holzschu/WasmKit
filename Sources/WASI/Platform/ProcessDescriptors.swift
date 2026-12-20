@@ -727,6 +727,17 @@ extension WASIBridgeToHost {
             let flags = AT_RESOLVE_BENEATH | (symlinkFollow ? 0 : AT_SYMLINK_NOFOLLOW)
             guard Darwin.fstatat(directory, path, &attributes, flags) == 0 else {
                 let error = errno
+                // iOS/a-Shell: the "fstatat()" command failed, but that may be because path is an
+                // absolute path. So we also try it:
+                var returnValue: Int32 = 0
+                if symlinkFollow {
+                    returnValue = stat(path, &attributes)
+                } else {
+                    returnValue = Darwin.lstat(path, &attributes)
+                }
+                if (returnValue == 0) {
+                    return attributes
+                }
                 if error == ENOTCAPABLE { throw WASIAbi.Errno.EPERM }
                 throw try WASIAbi.Errno(platformErrno: error)
             }

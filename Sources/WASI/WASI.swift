@@ -1486,10 +1486,15 @@ final class WASIImplementation: Sendable {
         dirFd: WASIAbi.Fd, flags: WASIAbi.LookupFlags, path: String
     ) throws -> WASIAbi.Filestat {
         NSLog("%@", "WK path_filestat_get: path = \(path) dirFd = \(dirFd)")
+        var actualPath = path
+        // Sometimes, Wasi removes the "/" at the beginning of absolute paths
+        if !path.hasPrefix("/") && !FileManager().fileExists(atPath: path) && FileManager().fileExists(atPath: "/" + path) {
+            actualPath = "/" + path
+        }
         #if (os(macOS) || os(iOS)) && FileSystem
             if #available(macOS 26, iOS 26, *),
                 let attributes = try withProcessParentPath(
-                    directory: dirFd, path: path,
+                    directory: dirFd, path: actualPath,
                     { parent, remainder in
                         try WASIBridgeToHost.confinedStat(
                             directory: parent.rawValue, path: remainder, symlinkFollow: flags.contains(.SYMLINK_FOLLOW))
@@ -1500,17 +1505,12 @@ final class WASIImplementation: Sendable {
         #endif
         #if os(iOS)
         if let directory = try grantedDirectory(fd: dirFd) {
-            return try directory.attributes(path: path, symlinkFollow: flags.contains(.SYMLINK_FOLLOW))
+            return try directory.attributes(path: actualPath, symlinkFollow: flags.contains(.SYMLINK_FOLLOW))
         }
         // a-Shell: call stat directly, convert into fileStat structure
         // TODO: change this with Swift 6.4 / Xcode 27
         var fd_stat = stat()
         var returnValue: Int32 = 0
-        var actualPath = path
-        // Sometimes, Wasi removes the "/" at the beginning of absolute paths
-        if !path.hasPrefix("/") && !FileManager().fileExists(atPath: path) && FileManager().fileExists(atPath: "/" + path) {
-            actualPath = "/" + path
-        }
         if flags.contains(.SYMLINK_FOLLOW) {
             returnValue = stat(actualPath, &fd_stat)
         } else {
