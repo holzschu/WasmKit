@@ -1033,6 +1033,20 @@ final class WASIImplementation: Sendable {
             try closingEntry.close()
         }
     }
+    
+    /// chdir to a file descriptor:
+    func fd_fchdir(fd: WASIAbi.Fd) throws {
+        let fileEntry = try fdTable.withLock { table -> any WASIFile in
+            guard case .file(let fileEntry) = table[fd] else {
+                throw WASIAbi.Errno.EBADF
+            }
+            return fileEntry
+        }
+        guard let hostFd = fileEntry.hostFileDescriptor else {
+            throw WASIAbi.Errno.EBADF
+        }
+        fchdir(hostFd)
+    }
 
     /// Synchronize the data of a file to disk.
     func fd_datasync(fd: WASIAbi.Fd) throws {

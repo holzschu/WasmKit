@@ -704,6 +704,17 @@ extension WASIImplementation {
             }
         }
 
+        preview1["ashell_fchdir"] = wasiFunction(
+            type: .init(parameters: [.i32], results: [.i32])
+        )
+        { caller, arguments in
+            try withMemoryBuffer(caller: caller) { buffer in
+                // i(i)
+                try self.fd_fchdir(fd: arguments[0].i32)
+                return [.i32(.init(WASIAbi.Errno.SUCCESS.rawValue))]
+            }
+        }
+
         preview1["ashell_system"] = wasiFunction(
             type: .init(parameters: [.i32, .i32], results: [.i32])
         )
@@ -795,6 +806,7 @@ let preview1Signatures: [(name: String, type: FunctionType)] = [
     ("sock_shutdown", .init(parameters: [.i32, .i32], results: [.i32])),
     ("ashell_getcwd", .init(parameters: [.i32, .i32, .i32], results: [.i32])),
     ("ashell_chdir", .init(parameters: [.i32, .i32], results: [.i32])),
+    ("ashell_fchdir", .init(parameters: [.i32], results: [.i32])),
     ("ashell_system", .init(parameters: [.i32, .i32], results: [.i32]))
 ]
 
